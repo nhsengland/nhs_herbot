@@ -82,7 +82,7 @@ class TestCustomExceptions:
             ),
         ],
     )
-    def test_columns_not_found_error(self, mock_error, kwargs_dicts, expected_message):
+    def test_columns_not_found_error(self, mock_error, kwargs_dicts, expected_message, capsys):
         """
         Test that the ColumnsNotFoundError raises the correct message. Cases include:
         - One column set with all values not found in the dataset_columns
@@ -101,6 +101,8 @@ class TestCustomExceptions:
                 **kwargs_dicts,
             )
         mock_error.assert_called_with(expected_message)
+        captured = capsys.readouterr()
+        assert captured.out == ""
 
     @pytest.mark.parametrize(
         "kwargs_dicts",

@@ -102,7 +102,6 @@ class ColumnsNotFoundError(LoggedException):
             self.message = "\n\t".join(
                 [base_message, missing_columns_message_start] + columns_messages
             )
-            print(repr(self.message))
             super().__init__(self.message)
         else:
             self.message = "No missing columns found. This error might have raised in error."
