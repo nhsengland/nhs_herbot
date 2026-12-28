@@ -96,7 +96,7 @@ NHS HERBOT (Healthcare's Handy, Easy, and Reusable Box of Tricks) is a Python pa
 ## Development Status
 
 **Current Status:** Work in Progress (Alpha)
-**Version:** 2025.04.02
+**Version:** see `nhs_herbot.__version__` (the single source of truth, defined in `nhs_herbot/__init__.py`)
 **Maintenance:** Actively maintained
 **Last Updated:** August 2025
 
@@ -136,7 +136,7 @@ This project processes and produces various types of healthcare data:
 
 - SQL Server connectivity drivers (for database operations)
 - pytest (for running tests)
-- black, flake8, isort (for development and code quality)
+- ruff and tox (for development, formatting and code quality)
 
 **System Requirements:**
 
@@ -166,42 +166,65 @@ git clone https://github.com/nhsengland/nhs_herbot.git
 cd nhs_herbot
 pip install -e .[sql,dev]
 ```
-```
 
 ### Basic Usage
+
+This example runs as written, without a database:
+
+<!-- readme-example: runnable -->
+```python
+import io
+
+import nhs_herbot as herbot
+
+# Load CSV data (any argument accepted by pandas.read_csv can be passed)
+data = herbot.load_csv_data(
+    "referrals",
+    filepath_or_buffer=io.StringIO("Patient ID,Org Code\n1,A01\n2,B02\n"),
+)
+
+# Normalise column names: "Patient ID" -> "patient_id", "Org Code" -> "org_code"
+data = herbot.normalise_column_names(data)
+
+# Join datasets; columns can have different names on each side
+orgs = herbot.normalise_column_names(
+    herbot.load_csv_data(
+        "organisations",
+        filepath_or_buffer=io.StringIO("Code,Name\nA01,Practice A\nB02,Practice B\n"),
+    )
+)
+joined = herbot.join_datasets(data, orgs, left_on="org_code", right_on="code")
+
+# Convert a financial period to a date: month 1 is April, and the year is
+# written as CCYY1YY2, so 2024-25 is 202425. Month 4 of 2024-25 is July 2024.
+period_start = herbot.convert_fin_dates(fin_month=4, fin_year=202425)
+```
+
+SQL Server operations need a reachable server, the ODBC system libraries and the `sql` extras (see below):
 
 ```python
 import nhs_herbot as herbot
 
-# Load and process CSV data
-data = herbot.load_csv('your_data.csv')
-
-# Normalise column names
-normalised_data = herbot.normalise_column_names(data)
-
-# Connect to SQL Server and query data
-with herbot.SQLServer(server='your_server', database='your_db') as sql:
+with herbot.SQLServer(server="your_server", uid="your_user", database="your_db") as sql:
     # Read data
-    results = sql.query('SELECT * FROM your_table')
+    results = sql.query("SELECT * FROM your_table")
 
     # Write data
-    sql.write_dataframe(data, 'new_table', if_exists='replace')
+    sql.write_dataframe(results, "new_table", if_exists="replace")
 
-    # Execute non-query operations
-    rows_affected = sql.execute_non_query('UPDATE table SET status = ?', {'status': 'processed'})
+    # Non-query statements. Parameters are substituted with Python's str.format,
+    # so use {name} placeholders and pass trusted values only (this is not SQL
+    # parameter binding).
+    rows_affected = sql.execute_non_query(
+        "UPDATE your_table SET status = '{status}'", {"status": "processed"}
+    )
 
     # Bulk insert for large datasets
-    sql.bulk_insert(large_df, 'bulk_table', batch_size=5000)
+    sql.bulk_insert(results, "bulk_table", batch_size=5000)
 
-    # Check if table exists
-    if sql.table_exists('target_table'):
+    # Check if a table exists
+    if sql.table_exists("target_table"):
         print("Table exists!")
-
-# Join datasets
-joined_data = herbot.join_datasets(left_df, right_df, join_columns=['id'])
-
-# Convert financial dates
-date_data = herbot.convert_fin_dates(fin_month=4, fin_year=2024)
 ```
 
 ### System Dependencies for SQL Server
@@ -276,10 +299,9 @@ tox
 
 **Available environments:**
 - `py39`, `py310`, `py311`, `py312`: Run tests with different Python versions
-- `lint`: Code quality checks (black, isort, flake8)
-- `format`: Auto-format code with black and isort
-- `type-check`: Type checking with mypy
-- `docs`: Build documentation
+- `lint`: Code quality checks with ruff (`ruff check` and `ruff format --check`)
+- `format`: Auto-format code with ruff
+- `docs`: Build documentation with MkDocs
 
 For detailed tox usage, see [docs/tox-usage.md](docs/docs/tox-usage.md).
 
