@@ -11,7 +11,7 @@ NoDatasetsProvidedError(Exception)
 
 Functions
 ---------
-load_csv_data(dataset_name: str, **read_csv_kwargs) -> pd.DataFrame
+load_csv_data(dataset_name, *, fallback_encoding=None, normalise_columns=False, **read_csv_kwargs)
 load_datasets(datasets: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]
 
 Constants
@@ -23,6 +23,8 @@ DATASETS : dict
 
 """
 
+from __future__ import annotations
+
 from typing import Any
 
 from loguru import logger
@@ -30,9 +32,16 @@ import pandas as pd
 import tqdm
 
 from nhs_herbot.errors import NoDatasetsProvidedError, NoFilePathProvidedError
+from nhs_herbot.utils import normalise_column_names
 
 
-def load_csv_data(dataset_name: str, **read_csv_kwargs) -> pd.DataFrame:
+def load_csv_data(
+    dataset_name: str,
+    *,
+    fallback_encoding: str | None = None,
+    normalise_columns: bool = False,
+    **read_csv_kwargs,
+) -> pd.DataFrame:
     """
     Load CSV data into a pandas DataFrame.
 
@@ -40,6 +49,11 @@ def load_csv_data(dataset_name: str, **read_csv_kwargs) -> pd.DataFrame:
     ----------
     dataset_name : str
         The name of the dataset being loaded.
+    fallback_encoding : str, optional
+        Retry once with this encoding if the requested encoding (default UTF-8)
+        fails to decode a path or seekable binary buffer. By default, do not retry.
+    normalise_columns : bool, optional
+        Apply ``normalise_column_names`` after loading. Defaults to False.
     **read_csv_kwargs : dict
         Additional keyword arguments to pass to `pd.read_csv`. Must include `filepath_or_buffer`.
 
@@ -64,10 +78,31 @@ def load_csv_data(dataset_name: str, **read_csv_kwargs) -> pd.DataFrame:
 
     logger.info(f"Loading {dataset_name} data from: {filepath_or_buffer}")
 
-    return pd.read_csv(
-        skip_blank_lines=True,
-        **read_csv_kwargs,
-    ).dropna(how="all")
+    # A failed read can consume part of a stream, even when decoding fails early.
+    position = None
+    if (
+        fallback_encoding
+        and hasattr(filepath_or_buffer, "seekable")
+        and filepath_or_buffer.seekable()
+    ):
+        position = filepath_or_buffer.tell()
+
+    try:
+        df = pd.read_csv(skip_blank_lines=True, **read_csv_kwargs)
+    except UnicodeDecodeError:
+        if not fallback_encoding or (hasattr(filepath_or_buffer, "read") and position is None):
+            raise
+        if position is not None:
+            filepath_or_buffer.seek(position)
+        encoding = read_csv_kwargs.get("encoding") or "utf-8"
+        logger.warning(
+            f"Could not decode {dataset_name} as {encoding}. Retrying with {fallback_encoding}."
+        )
+        read_csv_kwargs["encoding"] = fallback_encoding
+        df = pd.read_csv(skip_blank_lines=True, **read_csv_kwargs)
+
+    df = df.dropna(how="all")
+    return normalise_column_names(df) if normalise_columns else df
 
 
 def load_datasets(
