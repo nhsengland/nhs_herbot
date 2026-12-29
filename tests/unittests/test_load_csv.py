@@ -2,6 +2,8 @@
 Tests for nhs_herbot/data_in/load_csv.py
 """
 
+from io import BytesIO
+
 import pandas as pd
 import pytest
 
@@ -44,6 +46,57 @@ class TestLoadCsvData:
             skip_blank_lines=expected_skip_blank_lines,
             filepath_or_buffer=expected_filepath_or_buffer,
         )
+
+    def test_fallback_encoding(self, tmp_path, mocker):
+        path = tmp_path / "extract.csv"
+        path.write_bytes(" Name ;Cost\nCafé;£2\n;\n".encode("cp1252"))
+        warning = mocker.patch("nhs_herbot.load_csv.logger.warning")
+
+        with pytest.raises(UnicodeDecodeError):
+            load_csv_data("sample", filepath_or_buffer=path, sep=";")
+
+        result = load_csv_data(
+            "sample", filepath_or_buffer=path, sep=";", fallback_encoding="cp1252"
+        )
+        assert result.to_dict("list") == {" Name ": ["Café"], "Cost": ["£2"]}
+        warning.assert_called_once()
+        message = warning.call_args.args[0].lower()
+        assert "sample" in message
+        assert "utf-8" in message
+        assert "cp1252" in message
+
+    def test_fallback_rewinds_buffer_to_initial_position(self):
+        buffer = BytesIO(b"skip\nName\nAndr\xe9\n")
+        buffer.seek(5)
+        result = load_csv_data(
+            "sample", filepath_or_buffer=buffer, encoding="ascii", fallback_encoding="latin-1"
+        )
+        assert result.to_dict("list") == {"Name": ["André"]}
+
+    def test_normalise_columns_after_successful_first_read(self, mocker):
+        warning = mocker.patch("nhs_herbot.load_csv.logger.warning")
+        result = load_csv_data(
+            "sample",
+            filepath_or_buffer=BytesIO(" Site / Code ,City\nA,Zürich\n".encode()),
+            normalise_columns=True,
+            fallback_encoding="cp1252",
+        )
+        assert result.to_dict("list") == {"site_code": ["A"], "city": ["Zürich"]}
+        warning.assert_not_called()
+
+    def test_non_seekable_buffer_is_not_retried(self, mocker):
+        buffer = BytesIO(b"Name\nAndr\xe9\n")
+        mocker.patch.object(buffer, "seekable", return_value=False)
+        reader = mocker.spy(pd, "read_csv")
+        with pytest.raises(UnicodeDecodeError):
+            load_csv_data("sample", filepath_or_buffer=buffer, fallback_encoding="latin-1")
+        reader.assert_called_once()
+
+    def test_no_fallback_on_parse_error(self, mock_read_csv):
+        mock_read_csv.side_effect = pd.errors.ParserError("bad data")
+        with pytest.raises(pd.errors.ParserError, match="bad data"):
+            load_csv_data("sample", filepath_or_buffer="test", fallback_encoding="latin-1")
+        mock_read_csv.assert_called_once()
 
     def test_return_type(self, mock_read_csv):
         """
