@@ -134,7 +134,7 @@ This project processes and produces various types of healthcare data:
 
 **Optional Dependencies:**
 
-- SQL Server connectivity drivers (for database operations)
+- SQL Server connectivity via pyodbc and SQLAlchemy (install the `[sql]` extra)
 - pytest (for running tests)
 - black, flake8, isort (for development and code quality)
 
@@ -181,14 +181,28 @@ normalised_data = herbot.normalise_column_names(data)
 
 # Connect to SQL Server and query data
 with herbot.SQLServer(server='your_server', database='your_db') as sql:
-    # Read data
-    results = sql.query('SELECT * FROM your_table')
+    # Read data with safely bound values
+    results = sql.query(
+        'SELECT * FROM dbo.your_table WHERE status = :status',
+        params={'status': 'active'},
+    )
 
     # Write data
     sql.write_dataframe(data, 'new_table', if_exists='replace')
 
-    # Execute non-query operations
-    rows_affected = sql.execute_non_query('UPDATE table SET status = ?', {'status': 'processed'})
+    # Execute non-query operations with safely bound values
+    rows_affected = sql.execute_non_query(
+        'UPDATE dbo.your_table SET status = :status WHERE id = :record_id',
+        params={'status': 'processed', 'record_id': 123},
+    )
+
+    # SQL identifiers (such as schema and table names) cannot be bound as values.
+    # Use the explicit identifier_replacements argument; names are quoted by the dialect.
+    results = sql.query(
+        'SELECT * FROM {schema}.{table} WHERE status = :status',
+        params={'status': 'active'},
+        identifier_replacements={'schema': 'dbo', 'table': 'your_table'},
+    )
 
     # Bulk insert for large datasets
     sql.bulk_insert(large_df, 'bulk_table', batch_size=5000)

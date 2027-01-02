@@ -1,7 +1,8 @@
 """SQL Server database interaction module."""
 
+import re
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 from loguru import logger
 import pandas as pd
@@ -35,7 +36,7 @@ class SQLServer:
     --------
     >>> sql = SQLServer("myserver", "myuser", "mydatabase")
     >>> df = sql.query("SELECT * FROM table")
-    >>> df2 = sql.query_from_file("query.sql", {"param": "value"})
+    >>> df2 = sql.query_from_file("query.sql", params={"param": "value"})
     """
 
     def __init__(
@@ -60,7 +61,8 @@ class SQLServer:
         self.database = database
         self.driver = driver
         self.timeout = timeout
-        self._connection = None
+        self._engine = None
+        self._text = None
 
         # Validate inputs
         if not all([server, uid, database]):
@@ -72,7 +74,21 @@ class SQLServer:
         self._connect()
 
     def _connect(self) -> None:
-        """Establish database connection."""
+        """Create and verify a SQLAlchemy engine for SQL Server."""
+        pyodbc = ODBCDriverDetector.get_pyodbc()
+        if pyodbc is None:
+            raise ImportError("pyodbc is required for SQL Server support")
+
+        try:
+            from sqlalchemy import create_engine, text
+            from sqlalchemy.engine import URL
+        except ImportError as e:
+            raise ImportError(
+                "SQL Server support requires SQLAlchemy. Install it with "
+                "`pip install nhs-herbot[sql]`."
+            ) from e
+
+        self._pyodbc = pyodbc
         conn_str = (
             f"DRIVER={{{self.driver}}};"
             f"SERVER={self.server};"
@@ -83,105 +99,184 @@ class SQLServer:
         )
 
         try:
-            logger.info(f"Connecting to database '{self.database}' on server '{self.server}'")
-            self._connection = self._pyodbc.connect(conn_str, timeout=self.timeout)
+            logger.info(
+                f"Connecting to database '{self.database}' on server '{self.server}'"
+            )
+            connection_url = URL.create(
+                "mssql+pyodbc",
+                query={"odbc_connect": conn_str},
+            )
+            self._engine = create_engine(connection_url, pool_pre_ping=True)
+            # Verify credentials and connectivity now, rather than deferring
+            # connection errors until the first query.
+            with self._engine.connect():
+                pass
+            self._text = text
             logger.success("Database connection successful")
-        except self._pyodbc.Error as e:
-            error_msg = f"Failed to connect to database '{self.database}' on server '{self.server}': {str(e)}"
+        except Exception as e:
+            if self._engine is not None:
+                self._engine.dispose()
+                self._engine = None
+            error_msg = (
+                f"Failed to connect to database '{self.database}' "
+                f"on server '{self.server}': {str(e)}"
+            )
             raise DatabaseConnectionError(error_msg) from e
 
-    def query(self, sql: str) -> pd.DataFrame:
+    def _apply_identifier_replacements(
+        self,
+        sql: str,
+        identifier_replacements: Optional[Mapping[str, str]],
+    ) -> str:
+        """Replace explicitly declared SQL identifier placeholders with quoted names.
+
+        SQL bind parameters are for values, not table or schema names. Identifiers
+        therefore use a separate opt-in mapping and are quoted by the active dialect.
+        Each placeholder represents one identifier component; qualify names by using
+        separate placeholders, for example ``{schema}.{table}``.
         """
-        Execute a SQL query and return results as DataFrame.
+        placeholders = set(re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", sql))
+        replacements = dict(identifier_replacements or {})
+
+        if not placeholders and replacements:
+            raise InvalidParametersError(
+                "identifier_replacements was provided, but the SQL contains no "
+                "identifier placeholders"
+            )
+        if placeholders and not replacements:
+            raise InvalidParametersError(
+                "SQL contains identifier placeholders; pass them explicitly using "
+                "identifier_replacements"
+            )
+        missing = placeholders - replacements.keys()
+        extra = replacements.keys() - placeholders
+        if missing or extra:
+            details = []
+            if missing:
+                details.append(f"missing identifiers: {', '.join(sorted(missing))}")
+            if extra:
+                details.append(f"unused identifiers: {', '.join(sorted(extra))}")
+            raise InvalidParametersError("; ".join(details))
+
+        if not placeholders:
+            return sql
+        if self._engine is None:
+            raise SQLExecutionError("No database engine available")
+
+        preparer = self._engine.dialect.identifier_preparer
+
+        def quote_identifier(match: re.Match[str]) -> str:
+            name = replacements[match.group(1)]
+            if (
+                not isinstance(name, str)
+                or not name
+                or "." in name
+                or any(ord(character) < 32 for character in name)
+            ):
+                raise InvalidParametersError(
+                    "Each identifier must be a non-empty, single identifier component "
+                    "without control characters or dots"
+                )
+            return preparer.quote_identifier(name)
+
+        return re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", quote_identifier, sql)
+
+    def query(
+        self,
+        sql: str,
+        params: Optional[Mapping[str, Any]] = None,
+        identifier_replacements: Optional[Mapping[str, str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Execute a parameterized SQL query and return results as a DataFrame.
+
+        Values must be supplied through named SQLAlchemy bind parameters, e.g.
+        ``WHERE status = :status`` with ``params={"status": "active"}``.
+        SQL identifiers can only be substituted explicitly with
+        ``identifier_replacements`` and are quoted by the SQL dialect.
 
         Parameters
         ----------
         sql : str
             SQL query to execute
+        params : Mapping[str, Any], optional
+            Values for named bind parameters
+        identifier_replacements : Mapping[str, str], optional
+            Explicit schema/table/column identifier replacements
 
         Returns
         -------
         pd.DataFrame
             Query results
-
-        Raises
-        ------
-        SQLExecutionError
-            If query execution fails
         """
-        if not sql.strip():
+        if not sql or not sql.strip():
             raise InvalidParametersError("SQL query cannot be empty")
+        if self._engine is None or self._text is None:
+            raise SQLExecutionError("No database engine available")
 
         try:
+            statement = self._apply_identifier_replacements(sql, identifier_replacements)
             logger.info("Executing SQL query")
-            df = pd.read_sql(sql, self._connection)
+            with self._engine.connect() as connection:
+                df = pd.read_sql(self._text(statement), connection, params=dict(params or {}))
             logger.info(
                 f"Query executed successfully, returned {len(df)} rows and {len(df.columns)} columns"
             )
             return df
+        except (InvalidParametersError, SQLExecutionError):
+            raise
         except Exception as e:
             error_msg = f"Failed to execute SQL query: {str(e)}"
             raise SQLExecutionError(error_msg) from e
 
     def query_from_file(
-        self, file_path: Union[str, Path], replacements: Optional[dict[str, str]] = None
+        self,
+        file_path: Union[str, Path],
+        params: Optional[Mapping[str, Any]] = None,
+        identifier_replacements: Optional[Mapping[str, str]] = None,
     ) -> pd.DataFrame:
         """
-        Load SQL from file, apply replacements, and execute.
+        Load a SQL file and execute it with bound values and optional quoted identifiers.
 
         Parameters
         ----------
         file_path : Union[str, Path]
             Path to SQL file
-        replacements : Optional[Dict[str, str]], optional
-            Dictionary of replacements to apply using str.format(), by default None
+        params : Mapping[str, Any], optional
+            Values for named bind parameters in the SQL file
+        identifier_replacements : Mapping[str, str], optional
+            Explicit identifier placeholders, such as {"schema": "dbo", "table": "records"}
 
         Returns
         -------
         pd.DataFrame
             Query results
-
-        Raises
-        ------
-        InvalidParametersError
-            If file doesn't exist or other parameter issues
-        SQLExecutionError
-            If file reading or query execution fails
         """
-        if replacements is None:
-            replacements = {}
-
         file_path = Path(file_path)
-
         if not file_path.exists():
             raise InvalidParametersError(f"SQL file not found: {file_path}")
-
         if not file_path.is_file():
             raise InvalidParametersError(f"Path is not a file: {file_path}")
 
         try:
             logger.info(f"Reading SQL query from file: {file_path}")
-            with open(file_path, encoding="utf-8") as file:
-                sql = file.read()
-
-            # Apply replacements using format
-            if replacements:
-                logger.info(f"Applying {len(replacements)} replacements to SQL query")
-                sql = sql.format(**replacements)
-
-            return self.query(sql)
-
-        except FileNotFoundError as e:
-            raise InvalidParametersError(f"SQL file not found: {file_path}") from e
-        except Exception as e:
-            error_msg = f"Failed to read or execute SQL file '{file_path}': {str(e)}"
-            raise SQLExecutionError(error_msg) from e
+            sql = file_path.read_text(encoding="utf-8")
+            return self.query(
+                sql,
+                params=params,
+                identifier_replacements=identifier_replacements,
+            )
+        except (InvalidParametersError, SQLExecutionError):
+            raise
+        except OSError as e:
+            raise InvalidParametersError(f"Failed to read SQL file '{file_path}': {e}") from e
 
     def close(self) -> None:
-        """Close database connection."""
-        if self._connection:
+        """Dispose of the SQLAlchemy connection pool."""
+        if self._engine is not None:
             try:
-                self._connection.close()
+                self._engine.dispose()
+                self._engine = None
                 logger.info("Database connection closed")
             except Exception as e:
                 logger.warning(f"Error closing database connection: {str(e)}")
@@ -249,7 +344,7 @@ class SQLServer:
             logger.info(f"Writing DataFrame to table {full_table_name}")
             df.to_sql(
                 name=table_name,
-                con=self._connection,
+                con=self._engine,
                 schema=schema,
                 if_exists=if_exists,  # type: ignore
                 index=index,
@@ -261,111 +356,69 @@ class SQLServer:
             error_msg = f"Failed to write DataFrame to {schema}.{table_name}: {str(e)}"
             raise SQLExecutionError(error_msg) from e
 
-    def execute_non_query(self, sql: str, params: Optional[dict[str, str]] = None) -> int:
+    def execute_non_query(
+        self,
+        sql: str,
+        params: Optional[Mapping[str, Any]] = None,
+        identifier_replacements: Optional[Mapping[str, str]] = None,
+    ) -> int:
         """
-        Execute a non-query SQL statement (INSERT, UPDATE, DELETE, etc.).
+        Execute a parameterized non-query SQL statement (INSERT, UPDATE, DELETE, etc.).
 
-        Parameters
-        ----------
-        sql : str
-            SQL statement to execute
-        params : dict, optional
-            Optional parameters for SQL statement, by default None
+        Use named bind parameters for values, e.g. ``SET status = :status``.
+        Identifiers must be supplied separately through ``identifier_replacements``.
 
         Returns
         -------
         int
             Number of rows affected
-
-        Raises
-        ------
-        InvalidParametersError
-            If SQL is empty
-        SQLExecutionError
-            If execution fails
         """
         if not sql or not sql.strip():
             raise InvalidParametersError("SQL statement cannot be empty")
-
-        if self._connection is None:
-            raise SQLExecutionError("No database connection available")
+        if self._engine is None or self._text is None:
+            raise SQLExecutionError("No database engine available")
 
         try:
+            statement = self._apply_identifier_replacements(sql, identifier_replacements)
             logger.info("Executing non-query SQL statement")
-            cursor = self._connection.cursor()
-
-            # Format SQL with parameters if provided
-            if params:
-                logger.info(f"Applying {len(params)} parameter replacements")
-                formatted_sql = sql.format(**params)
-            else:
-                formatted_sql = sql
-
-            cursor.execute(formatted_sql)
-            rowcount = cursor.rowcount
-            self._connection.commit()
-            cursor.close()
-
+            with self._engine.begin() as connection:
+                result = connection.execute(self._text(statement), dict(params or {}))
+                rowcount = result.rowcount
             logger.info(f"Non-query executed successfully, {rowcount} rows affected")
             return rowcount
-
+        except (InvalidParametersError, SQLExecutionError):
+            raise
         except Exception as e:
-            try:
-                if self._connection:
-                    self._connection.rollback()
-                    logger.warning("Transaction rolled back due to error")
-            except Exception:
-                logger.error("Failed to rollback transaction")
             error_msg = f"Failed to execute non-query: {str(e)}"
             raise SQLExecutionError(error_msg) from e
 
     def execute_non_query_from_file(
-        self, file_path: Union[str, Path], params: Optional[dict[str, str]] = None
+        self,
+        file_path: Union[str, Path],
+        params: Optional[Mapping[str, Any]] = None,
+        identifier_replacements: Optional[Mapping[str, str]] = None,
     ) -> int:
-        """
-        Execute a non-query SQL statement from a file.
-
-        Parameters
-        ----------
-        file_path : Union[str, Path]
-            Path to SQL file
-        params : dict, optional
-            Optional parameters for SQL statement, by default None
-
-        Returns
-        -------
-        int
-            Number of rows affected
-
-        Raises
-        ------
-        InvalidParametersError
-            If file doesn't exist
-        SQLExecutionError
-            If execution fails
-        """
+        """Execute a parameterized non-query SQL statement from a file."""
         file_path = Path(file_path)
-
         if not file_path.exists():
             raise InvalidParametersError(f"SQL file not found: {file_path}")
-
         if not file_path.is_file():
             raise InvalidParametersError(f"Path is not a file: {file_path}")
 
         try:
             logger.info(f"Reading non-query SQL from file: {file_path}")
-            with open(file_path, encoding="utf-8") as file:
-                sql_content = file.read()
-
-            return self.execute_non_query(sql_content, params)
-
-        except FileNotFoundError as e:
-            raise InvalidParametersError(f"SQL file not found: {file_path}") from e
-        except Exception as e:
-            if isinstance(e, (InvalidParametersError, SQLExecutionError)):
-                raise
-            error_msg = f"Failed to execute SQL from file '{file_path}': {str(e)}"
-            raise SQLExecutionError(error_msg) from e
+            sql_content = file_path.read_text(encoding="utf-8")
+            return self.execute_non_query(
+                sql_content,
+                params=params,
+                identifier_replacements=identifier_replacements,
+            )
+        except (InvalidParametersError, SQLExecutionError):
+            raise
+        except OSError as e:
+            raise InvalidParametersError(
+                f"Failed to read SQL file '{file_path}': {e}"
+            ) from e
 
     def bulk_insert(
         self,
@@ -411,7 +464,7 @@ class SQLServer:
             # Use pandas to_sql with method='multi' for better performance
             df.to_sql(
                 name=table_name,
-                con=self._connection,
+                con=self._engine,
                 schema=schema,
                 if_exists="append",
                 index=False,
@@ -473,7 +526,7 @@ class SQLServer:
 
             empty_df.to_sql(
                 name=table_name,
-                con=self._connection,
+                con=self._engine,
                 schema=schema,
                 if_exists="fail",
                 index=False,
@@ -487,7 +540,7 @@ class SQLServer:
 
     def table_exists(self, table_name: str, schema: str = "dbo") -> bool:
         """
-        Check if a table exists in the database.
+        Check if a table exists in the database using bound parameters.
 
         Parameters
         ----------
@@ -499,41 +552,27 @@ class SQLServer:
         Returns
         -------
         bool
-            True if table exists, False otherwise
-
-        Raises
-        ------
-        InvalidParametersError
-            If parameters are invalid
-        SQLExecutionError
-            If check fails
+            True if the table exists, False otherwise
         """
         if not table_name or not table_name.strip():
             raise InvalidParametersError("Table name cannot be empty")
+        if self._engine is None or self._text is None:
+            raise SQLExecutionError("No database engine available")
 
-        if self._connection is None:
-            raise SQLExecutionError("No database connection available")
-
-        try:
-            logger.info(f"Checking if table {schema}.{table_name} exists")
-            query = """
-            SELECT COUNT(*) as table_count
-            FROM INFORMATION_SCHEMA.TABLES
-            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+        statement = self._text(
             """
-
-            cursor = self._connection.cursor()
-            cursor.execute(query, (schema, table_name))
-            result = cursor.fetchone()
-            cursor.close()
-
-            if result is None:
-                return False
-
-            exists = result[0] > 0
-            logger.info(f"Table {schema}.{table_name} exists: {exists}")
-            return exists
-
+            SELECT COUNT(*) AS table_count
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :table_name
+            """
+        )
+        try:
+            with self._engine.connect() as connection:
+                result = connection.execute(
+                    statement,
+                    {"schema": schema, "table_name": table_name},
+                )
+                return bool(result.scalar())
         except Exception as e:
             error_msg = f"Failed to check if table {schema}.{table_name} exists: {str(e)}"
             raise SQLExecutionError(error_msg) from e
