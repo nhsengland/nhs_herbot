@@ -36,7 +36,7 @@ class SQLServer:
     --------
     >>> sql = SQLServer("myserver", "myuser", "mydatabase")
     >>> df = sql.query("SELECT * FROM table")
-    >>> df2 = sql.query_from_file("query.sql", {"param": "value"})
+    >>> df2 = sql.query_from_file("query.sql", params={"param": "value"})
     """
 
     def __init__(
@@ -85,7 +85,7 @@ class SQLServer:
         except ImportError as e:
             raise ImportError(
                 "SQL Server support requires SQLAlchemy. Install it with "
-                "\`pip install nhs-herbot[sql]\`."
+                "`pip install nhs-herbot[sql]`."
             ) from e
 
         self._pyodbc = pyodbc
