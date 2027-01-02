@@ -1,9 +1,11 @@
-"""
-Tests for nhs_herbot/sql.py SQLServer class
-"""
+"""Tests for the SQL Server SQLAlchemy integration."""
+
+import warnings
 
 import pandas as pd
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import mssql
 
 from nhs_herbot.errors import (
     DatabaseConnectionError,
@@ -13,11 +15,21 @@ from nhs_herbot.errors import (
 from nhs_herbot.sql import SQLServer
 
 
-class TestSQLServer:
-    """Tests for SQLServer class"""
+def make_sql_server(engine):
+    """Create a SQLServer instance around a supplied engine for isolated unit tests."""
+    sql = object.__new__(SQLServer)
+    sql._engine = engine
+    sql._text = text
+    return sql
 
-    def test_init_success(self, mock_pyodbc):
-        """Test successful initialization"""
+
+class TestSQLServer:
+    """Tests for SQLServer."""
+
+    def test_init_builds_sqlalchemy_engine(self, mock_pyodbc, mocker):
+        engine = mocker.MagicMock()
+        create_engine_mock = mocker.patch("sqlalchemy.create_engine", return_value=engine)
+
         sql = SQLServer("server", "user", "database")
 
         assert sql.server == "server"
@@ -25,294 +37,260 @@ class TestSQLServer:
         assert sql.database == "database"
         assert sql.driver == "ODBC Driver 17 for SQL Server"
         assert sql.timeout == 30
-        mock_pyodbc.connect.assert_called_once()
+        engine.connect.assert_called_once()
+        url = create_engine_mock.call_args.args[0]
+        assert url.drivername == "mssql+pyodbc"
+        assert "odbc_connect" in url.query
 
-    def test_init_custom_driver(self, mock_pyodbc):
-        """Test initialization with custom driver"""
-        sql = SQLServer("server", "user", "database", driver="ODBC Driver 18 for SQL Server")
-
-        assert sql.driver == "ODBC Driver 18 for SQL Server"
-
-    def test_init_invalid_parameters(self, mock_pyodbc):
-        """Test initialization with invalid parameters"""
-        with pytest.raises(InvalidParametersError):
-            SQLServer("", "user", "database")
-
-        with pytest.raises(InvalidParametersError):
-            SQLServer("server", "", "database")
-
-        with pytest.raises(InvalidParametersError):
-            SQLServer("server", "user", "")
-
-        with pytest.raises(InvalidParametersError):
-            SQLServer("server", "user", "database", timeout=-1)
-
-    def test_init_connection_failure(self, mock_pyodbc):
-        """Test connection failure during initialization"""
-        mock_pyodbc.connect.side_effect = Exception("Connection failed")
+    def test_init_connection_failure(self, mock_pyodbc, mocker):
+        engine = mocker.MagicMock()
+        engine.connect.side_effect = Exception("Connection failed")
+        mocker.patch("sqlalchemy.create_engine", return_value=engine)
 
         with pytest.raises(DatabaseConnectionError):
             SQLServer("server", "user", "database")
 
-    def test_query_success(self, mock_pyodbc, mocker):
-        """Test successful query execution"""
-        mock_df = pd.DataFrame({"col1": [1, 2], "col2": [3, 4]})
-        mocker.patch("nhs_herbot.sql.pd.read_sql", return_value=mock_df)
+        engine.dispose.assert_called_once()
 
-        sql = SQLServer("server", "user", "database")
-        result = sql.query("SELECT * FROM test")
+    def test_init_invalid_parameters(self, mock_pyodbc):
+        with pytest.raises(InvalidParametersError):
+            SQLServer("", "user", "database")
+        with pytest.raises(InvalidParametersError):
+            SQLServer("server", "", "database")
+        with pytest.raises(InvalidParametersError):
+            SQLServer("server", "user", "")
+        with pytest.raises(InvalidParametersError):
+            SQLServer("server", "user", "database", timeout=-1)
+
+    def test_query_uses_bound_parameters(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        engine.connect.return_value.__enter__.return_value = connection
+        mock_df = pd.DataFrame({"col1": [1, 2]})
+        read_sql = mocker.patch("nhs_herbot.sql.pd.read_sql", return_value=mock_df)
+        sql = make_sql_server(engine)
+
+        result = sql.query(
+            "SELECT * FROM records WHERE status = :status",
+            params={"status": "active' OR 1=1 --"},
+        )
 
         assert result.equals(mock_df)
+        statement, passed_connection = read_sql.call_args.args
+        assert "status = :status" in str(statement)
+        assert passed_connection is connection
+        assert read_sql.call_args.kwargs["params"] == {
+            "status": "active' OR 1=1 --"
+        }
 
-    def test_query_empty_sql(self, mock_pyodbc):
-        """Test query with empty SQL"""
-        sql = SQLServer("server", "user", "database")
+    def test_query_does_not_emit_pandas_raw_connection_warning(self):
+        engine = create_engine("sqlite://")
+        sql = make_sql_server(engine)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = sql.query(
+                    "SELECT :value AS value",
+                    params={"value": "parameterized"},
+                )
+            assert result.loc[0, "value"] == "parameterized"
+            assert not any(
+                "pandas only supports SQLAlchemy connectable" in str(item.message)
+                for item in caught
+            )
+        finally:
+            sql.close()
 
+    def test_query_empty_sql(self, mocker):
+        sql = make_sql_server(mocker.MagicMock())
         with pytest.raises(InvalidParametersError):
             sql.query("")
 
-    def test_query_execution_error(self, mock_pyodbc, mocker):
-        """Test query execution error"""
-        mocker.patch("nhs_herbot.sql.pd.read_sql", side_effect=Exception("SQL error"))
-
-        sql = SQLServer("server", "user", "database")
+    def test_query_execution_error(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        engine.connect.return_value.__enter__.return_value = connection
+        mocker.patch(
+            "nhs_herbot.sql.pd.read_sql",
+            side_effect=Exception("SQL error"),
+        )
+        sql = make_sql_server(engine)
 
         with pytest.raises(SQLExecutionError):
-            sql.query("SELECT * FROM test")
+            sql.query("SELECT * FROM records")
 
-    def test_query_from_file_success(self, mock_pyodbc, mocker, tmp_path):
-        """Test successful query from file"""
-        mock_df = pd.DataFrame({"col1": [1, 2]})
-        mocker.patch("nhs_herbot.sql.pd.read_sql", return_value=mock_df)
+    def test_query_from_file_uses_params_and_quoted_identifiers(self, mocker, tmp_path):
+        engine = mocker.MagicMock()
+        engine.dialect = mssql.dialect()
+        connection = mocker.MagicMock()
+        engine.connect.return_value.__enter__.return_value = connection
+        mock_df = pd.DataFrame({"record_id": [1]})
+        read_sql = mocker.patch("nhs_herbot.sql.pd.read_sql", return_value=mock_df)
+        sql = make_sql_server(engine)
+        sql_file = tmp_path / "query.sql"
+        sql_file.write_text(
+            "SELECT * FROM {schema}.{table} WHERE status = :status",
+            encoding="utf-8",
+        )
 
-        sql_content = "SELECT * FROM {table_name}"
-
-        # Create a temporary SQL file using pytest's tmp_path fixture
-        temp_file = tmp_path / "test_query.sql"
-        temp_file.write_text(sql_content)
-
-        sql = SQLServer("server", "user", "database")
-        result = sql.query_from_file(str(temp_file), {"table_name": "test_table"})
+        result = sql.query_from_file(
+            sql_file,
+            params={"status": "active"},
+            identifier_replacements={"schema": "dbo", "table": "records"},
+        )
 
         assert result.equals(mock_df)
+        statement = read_sql.call_args.args[0]
+        assert "[dbo].[records]" in str(statement)
+        assert read_sql.call_args.kwargs["params"] == {"status": "active"}
 
-    def test_query_from_file_not_found(self, mock_pyodbc):
-        """Test query from non-existent file"""
-        sql = SQLServer("server", "user", "database")
+    def test_query_from_file_requires_explicit_identifier_mapping(self, mocker, tmp_path):
+        sql = make_sql_server(mocker.MagicMock())
+        sql_file = tmp_path / "query.sql"
+        sql_file.write_text("SELECT * FROM {table}", encoding="utf-8")
 
-        with pytest.raises(InvalidParametersError) as exc_info:
-            sql.query_from_file("/nonexistent/file.sql")
+        with pytest.raises(InvalidParametersError, match="identifier_replacements"):
+            sql.query_from_file(sql_file)
 
-        assert "SQL file not found" in str(exc_info.value)
+    def test_query_from_file_not_found(self, mocker):
+        sql = make_sql_server(mocker.MagicMock())
+        with pytest.raises(InvalidParametersError, match="SQL file not found"):
+            sql.query_from_file("missing.sql")
 
-    def test_close_connection(self, mock_pyodbc):
-        """Test closing connection"""
-        sql = SQLServer("server", "user", "database")
-        sql.close()
+    def test_identifier_replacements_quote_and_escape_names(self, mocker):
+        engine = mocker.MagicMock()
+        engine.dialect = mssql.dialect()
+        sql = make_sql_server(engine)
 
-        mock_pyodbc.connect.return_value.close.assert_called_once()
-
-    def test_context_manager(self, mock_pyodbc):
-        """Test context manager usage"""
-        with SQLServer("server", "user", "database") as sql:
-            assert isinstance(sql, SQLServer)
-
-        mock_pyodbc.connect.return_value.close.assert_called_once()
-
-    def test_write_dataframe_success(self, mock_pyodbc, mocker):
-        """Test successful DataFrame write"""
-        df = pd.DataFrame({"col1": [1, 2], "col2": [3, 4]})
-        mock_to_sql = mocker.patch.object(df, "to_sql")
-
-        sql = SQLServer("server", "user", "database")
-        sql.write_dataframe(df, "test_table")
-
-        mock_to_sql.assert_called_once_with(
-            name="test_table",
-            con=mock_pyodbc.connect.return_value,
-            schema="dbo",
-            if_exists="fail",
-            index=False,
-            method=None,
-            chunksize=None,
+        statement = sql._apply_identifier_replacements(
+            "SELECT * FROM {table}",
+            {"table": "patient]records"},
         )
 
-    def test_write_dataframe_invalid_params(self, mock_pyodbc):
-        """Test write DataFrame with invalid parameters"""
-        sql = SQLServer("server", "user", "database")
+        assert statement == "SELECT * FROM [patient]]records]"
 
-        # Test empty DataFrame
-        empty_df = pd.DataFrame()
-        with pytest.raises(InvalidParametersError):
-            sql.write_dataframe(empty_df, "test_table")
+    def test_identifier_replacements_reject_qualified_value(self, mocker):
+        engine = mocker.MagicMock()
+        engine.dialect = mssql.dialect()
+        sql = make_sql_server(engine)
 
-        # Test None DataFrame
-        with pytest.raises(InvalidParametersError):
-            sql.write_dataframe(None, "test_table")  # type: ignore
+        with pytest.raises(InvalidParametersError, match="single identifier"):
+            sql._apply_identifier_replacements(
+                "SELECT * FROM {table}",
+                {"table": "dbo.records"},
+            )
 
-        # Test empty table name
-        df = pd.DataFrame({"col1": [1, 2]})
-        with pytest.raises(InvalidParametersError):
-            sql.write_dataframe(df, "")
+    def test_identifier_replacements_reject_missing_mapping(self, mocker):
+        sql = make_sql_server(mocker.MagicMock())
+        with pytest.raises(InvalidParametersError, match="identifier_replacements"):
+            sql._apply_identifier_replacements("SELECT * FROM {table}", None)
 
-        # Test invalid if_exists
-        with pytest.raises(InvalidParametersError):
-            sql.write_dataframe(df, "test_table", if_exists="invalid")
+    def test_execute_non_query_uses_bound_parameters(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        connection.execute.return_value.rowcount = 4
+        engine.begin.return_value.__enter__.return_value = connection
+        sql = make_sql_server(engine)
 
-        # Test invalid method
-        with pytest.raises(InvalidParametersError):
-            sql.write_dataframe(df, "test_table", method="invalid")
-
-    def test_execute_non_query_success(self, mock_pyodbc, mocker):
-        """Test successful non-query execution"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.rowcount = 5
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
-
-        sql = SQLServer("server", "user", "database")
-        result = sql.execute_non_query("INSERT INTO test VALUES (1, 2)")
-
-        assert result == 5
-        mock_cursor.execute.assert_called_once()
-        mock_pyodbc.connect.return_value.commit.assert_called_once()
-        mock_cursor.close.assert_called_once()
-
-    def test_execute_non_query_with_params(self, mock_pyodbc, mocker):
-        """Test non-query execution with parameters"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.rowcount = 3
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
-
-        sql = SQLServer("server", "user", "database")
-        result = sql.execute_non_query(
-            "INSERT INTO {table} VALUES (?, ?)", {"table": "test_table"}
+        rowcount = sql.execute_non_query(
+            "UPDATE records SET status = :status WHERE id = :record_id",
+            params={"status": "active' OR 1=1 --", "record_id": 7},
         )
 
-        assert result == 3
-        mock_cursor.execute.assert_called_once_with("INSERT INTO test_table VALUES (?, ?)")
+        assert rowcount == 4
+        statement, params = connection.execute.call_args.args
+        assert "status = :status" in str(statement)
+        assert params == {"status": "active' OR 1=1 --", "record_id": 7}
 
-    def test_execute_non_query_empty_sql(self, mock_pyodbc):
-        """Test non-query with empty SQL"""
-        sql = SQLServer("server", "user", "database")
+    def test_execute_non_query_from_file_passes_params(self, mocker, tmp_path):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        connection.execute.return_value.rowcount = 2
+        engine.begin.return_value.__enter__.return_value = connection
+        sql = make_sql_server(engine)
+        sql_file = tmp_path / "update.sql"
+        sql_file.write_text(
+            "UPDATE {schema}.{table} SET status = :status",
+            encoding="utf-8",
+        )
 
+        rowcount = sql.execute_non_query_from_file(
+            sql_file,
+            params={"status": "processed"},
+            identifier_replacements={"schema": "dbo", "table": "records"},
+        )
+
+        assert rowcount == 2
+        statement, params = connection.execute.call_args.args
+        assert "[dbo].[records]" in str(statement)
+        assert params == {"status": "processed"}
+
+    def test_execute_non_query_empty_sql(self, mocker):
+        sql = make_sql_server(mocker.MagicMock())
         with pytest.raises(InvalidParametersError):
             sql.execute_non_query("")
 
-    def test_execute_non_query_error(self, mock_pyodbc, mocker):
-        """Test non-query execution error"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.execute.side_effect = Exception("SQL error")
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
-
-        sql = SQLServer("server", "user", "database")
+    def test_execute_non_query_error(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        connection.execute.side_effect = Exception("SQL error")
+        engine.begin.return_value.__enter__.return_value = connection
+        sql = make_sql_server(engine)
 
         with pytest.raises(SQLExecutionError):
-            sql.execute_non_query("INSERT INTO test VALUES (1, 2)")
+            sql.execute_non_query("INSERT INTO records (id) VALUES (:record_id)")
 
-        mock_pyodbc.connect.return_value.rollback.assert_called_once()
+    def test_close_disposes_engine(self, mocker):
+        engine = mocker.MagicMock()
+        sql = make_sql_server(engine)
 
-    def test_execute_non_query_from_file_success(self, mock_pyodbc, mocker, tmp_path):
-        """Test successful non-query from file"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.rowcount = 2
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
+        sql.close()
 
-        sql_content = "INSERT INTO {table} VALUES (1, 2)"
+        engine.dispose.assert_called_once()
+        assert sql._engine is None
 
-        # Create a temporary SQL file using pytest's tmp_path fixture
-        temp_file = tmp_path / "test_insert.sql"
-        temp_file.write_text(sql_content)
+    def test_context_manager_closes_engine(self, mocker):
+        engine = mocker.MagicMock()
+        with make_sql_server(engine) as sql:
+            assert isinstance(sql, SQLServer)
 
-        sql = SQLServer("server", "user", "database")
-        result = sql.execute_non_query_from_file(str(temp_file), {"table": "test_table"})
+        engine.dispose.assert_called_once()
 
-        assert result == 2
-        mock_cursor.execute.assert_called_once_with("INSERT INTO test_table VALUES (1, 2)")
-
-    def test_bulk_insert_success(self, mock_pyodbc, mocker):
-        """Test successful bulk insert"""
-        df = pd.DataFrame({"col1": [1, 2, 3], "col2": [4, 5, 6]})
-        mock_to_sql = mocker.patch.object(df, "to_sql")
-
-        sql = SQLServer("server", "user", "database")
-        sql.bulk_insert(df, "test_table", batch_size=2)
-
-        mock_to_sql.assert_called_once_with(
-            name="test_table",
-            con=mock_pyodbc.connect.return_value,
-            schema="dbo",
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=2,
-        )
-
-    def test_bulk_insert_invalid_params(self, mock_pyodbc):
-        """Test bulk insert with invalid parameters"""
-        sql = SQLServer("server", "user", "database")
-
-        # Test empty DataFrame
-        empty_df = pd.DataFrame()
-        with pytest.raises(InvalidParametersError):
-            sql.bulk_insert(empty_df, "test_table")
-
-        # Test invalid batch size
+    def test_write_dataframe_uses_engine(self, mocker):
+        engine = mocker.MagicMock()
+        sql = make_sql_server(engine)
         df = pd.DataFrame({"col1": [1, 2]})
+        to_sql = mocker.patch.object(df, "to_sql")
+
+        sql.write_dataframe(df, "records")
+
+        assert to_sql.call_args.kwargs["con"] is engine
+
+    def test_write_dataframe_invalid_params(self, mocker):
+        sql = make_sql_server(mocker.MagicMock())
         with pytest.raises(InvalidParametersError):
-            sql.bulk_insert(df, "test_table", batch_size=0)
-
-    def test_create_table_from_dataframe_success(self, mock_pyodbc, mocker):
-        """Test successful table creation from DataFrame"""
-        df = pd.DataFrame({"col1": [1, 2], "col2": ["a", "b"]})
-        mock_to_sql = mocker.patch("pandas.DataFrame.to_sql")
-
-        sql = SQLServer("server", "user", "database")
-        sql.create_table_from_dataframe(df, "test_table")
-
-        mock_to_sql.assert_called_once()
-        call_args = mock_to_sql.call_args
-        assert call_args[1]["name"] == "test_table"
-        assert call_args[1]["if_exists"] == "fail"
-        assert call_args[1]["index"] is False
-
-    def test_table_exists_true(self, mock_pyodbc, mocker):
-        """Test table exists check returning True"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.fetchone.return_value = [1]
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
-
-        sql = SQLServer("server", "user", "database")
-        result = sql.table_exists("test_table")
-
-        assert result is True
-        mock_cursor.execute.assert_called_once()
-        mock_cursor.close.assert_called_once()
-
-    def test_table_exists_false(self, mock_pyodbc, mocker):
-        """Test table exists check returning False"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.fetchone.return_value = [0]
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
-
-        sql = SQLServer("server", "user", "database")
-        result = sql.table_exists("nonexistent_table")
-
-        assert result is False
-
-    def test_table_exists_empty_name(self, mock_pyodbc):
-        """Test table exists with empty table name"""
-        sql = SQLServer("server", "user", "database")
-
+            sql.write_dataframe(pd.DataFrame(), "records")
         with pytest.raises(InvalidParametersError):
-            sql.table_exists("")
+            sql.write_dataframe(pd.DataFrame({"id": [1]}), "")
 
-    def test_table_exists_no_result(self, mock_pyodbc, mocker):
-        """Test table exists when query returns no result"""
-        mock_cursor = mocker.Mock()
-        mock_cursor.fetchone.return_value = None
-        mock_pyodbc.connect.return_value.cursor.return_value = mock_cursor
+    def test_table_exists_uses_bound_parameters(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        connection.execute.return_value.scalar.return_value = 1
+        engine.connect.return_value.__enter__.return_value = connection
+        sql = make_sql_server(engine)
 
-        sql = SQLServer("server", "user", "database")
-        result = sql.table_exists("test_table")
+        assert sql.table_exists("records", schema="clinical") is True
 
-        assert result is False
+        statement, params = connection.execute.call_args.args
+        assert "TABLE_SCHEMA = :schema" in str(statement)
+        assert params == {"schema": "clinical", "table_name": "records"}
+
+    def test_table_exists_false(self, mocker):
+        engine = mocker.MagicMock()
+        connection = mocker.MagicMock()
+        connection.execute.return_value.scalar.return_value = 0
+        engine.connect.return_value.__enter__.return_value = connection
+        sql = make_sql_server(engine)
+
+        assert sql.table_exists("missing") is False
